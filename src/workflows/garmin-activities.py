@@ -4,12 +4,26 @@ from datetime import datetime, UTC, timedelta
 import pytz
 from dotenv import load_dotenv
 from garminconnect import Garmin as GarminClient
-from notion_client import Client as NotionClient
+from notion_client import APIResponseError, Client as NotionClient
 
 from src.helpers import get_garmin_client, get_notion_client
 
 # Your local time zone, replace with the appropriate one if needed
 local_tz = pytz.timezone('America/Toronto')
+
+# Extra number columns in the Notion "Activities" database. The script creates any that are missing.
+AVG_HR = "Avg HR"
+MAX_HR = "Max HR"
+AVG_CADENCE = "Avg Cadence (spm)"
+ELEVATION_GAIN = "Elevation Gain (m)"
+ELEVATION_LOSS = "Elevation Loss (m)"
+DECOUPLING = "Decoupling (%)"
+EXTRA_NUMBER_PROPERTIES = [AVG_HR, MAX_HR, AVG_CADENCE, ELEVATION_GAIN, ELEVATION_LOSS, DECOUPLING]
+
+# Decoupling is only computed for running/walking/hiking/cycling activities with heart rate of at least this length
+MIN_DECOUPLING_DURATION_S = 20 * 60
+# Samples slower than this (m/s) count as stopped and are left out of the decoupling calculation
+MIN_MOVING_SPEED = 0.5
 
 ACTIVITY_ICONS = {
     "Barre": "https://img.icons8.com/?size=100&id=66924&format=png&color=000000",
@@ -121,6 +135,171 @@ def format_pace(average_speed: float) -> str:
         return ""
 
 
+def _to_number(value, digits: int = 0, zero_is_missing: bool = False):
+    # Round a Garmin value for Notion; return None when Garmin has no value.
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if zero_is_missing and number <= 0:
+        return None
+    return round(number) if digits == 0 else round(number, digits)
+
+
+def _activity_kind(activity: dict) -> str | None:
+    # "cycling" or "foot" for activities where decoupling makes sense, None otherwise.
+    type_key = ((activity.get('activityType') or {}).get('typeKey') or '').lower()
+    if any(word in type_key for word in ('cycling', 'biking', 'ride')):
+        return "cycling"
+    if any(word in type_key for word in ('running', 'walking', 'hiking')):
+        return "foot"
+    return None
+
+
+def should_compute_decoupling(activity: dict) -> bool:
+    duration = activity.get('movingDuration') or activity.get('duration') or 0
+    return (
+        _activity_kind(activity) is not None
+        and bool(activity.get('activityId'))
+        and bool(activity.get('averageHR'))
+        and duration >= MIN_DECOUPLING_DURATION_S
+    )
+
+
+def parse_detail_samples(details: dict) -> list[dict]:
+    # Garmin returns the time series in columns: metricDescriptors names each position in every sample's "metrics".
+    index_to_key = {}
+    for descriptor in details.get('metricDescriptors') or []:
+        key = descriptor.get('key')
+        index = descriptor.get('metricsIndex')
+        if isinstance(key, str) and isinstance(index, int) and not isinstance(index, bool) and index >= 0:
+            index_to_key[index] = key
+
+    samples = []
+    for sample in details.get('activityDetailMetrics') or []:
+        metrics = sample.get('metrics') or []
+        samples.append({key: metrics[index] for index, key in index_to_key.items() if index < len(metrics)})
+    return samples
+
+
+def _has_values(samples: list[dict], key: str) -> bool:
+    return any(isinstance(s.get(key), (int, float)) and s.get(key) > 0 for s in samples)
+
+
+def compute_decoupling(samples: list[dict], kind: str) -> float | None:
+    # Aerobic decoupling (Pa:HR, or Pw:HR on the bike): how much the output/heart-rate ratio drops from the first
+    # half of the activity to the second. EF = mean output / mean HR; decoupling % = (EF1 - EF2) / EF1 * 100.
+    # Positive = heart rate drifted up for the same pace (or power).
+    if kind == "cycling" and _has_values(samples, 'directPower'):
+        output_key = 'directPower'
+    elif kind == "foot" and _has_values(samples, 'directGradeAdjustedSpeed'):
+        output_key = 'directGradeAdjustedSpeed'  # grade-adjusted speed, when Garmin provides it
+    else:
+        output_key = 'directSpeed'
+
+    time_key = next(
+        (k for k in ('sumMovingDuration', 'sumDuration', 'sumElapsedDuration')
+         if any(isinstance(s.get(k), (int, float)) for s in samples)),
+        None,
+    )
+
+    valid = []
+    for position, sample in enumerate(samples):
+        heart_rate = sample.get('directHeartRate')
+        output = sample.get(output_key)
+        speed = sample.get('directSpeed')
+        moment = sample.get(time_key) if time_key else position
+        if not isinstance(heart_rate, (int, float)) or heart_rate <= 0:
+            continue
+        if not isinstance(output, (int, float)) or not isinstance(moment, (int, float)):
+            continue
+        if output_key == 'directPower':
+            if isinstance(speed, (int, float)) and speed < MIN_MOVING_SPEED:
+                continue  # stopped
+        elif output < MIN_MOVING_SPEED:
+            continue  # stopped
+        valid.append((float(moment), float(heart_rate), float(output)))
+
+    if len(valid) < 20:
+        return None
+
+    middle = (valid[0][0] + valid[-1][0]) / 2
+    first_half = [v for v in valid if v[0] <= middle]
+    second_half = [v for v in valid if v[0] > middle]
+    if len(first_half) < 10 or len(second_half) < 10:
+        return None
+
+    def efficiency(part):
+        mean_hr = sum(v[1] for v in part) / len(part)
+        mean_output = sum(v[2] for v in part) / len(part)
+        return mean_output / mean_hr
+
+    first_ef = efficiency(first_half)
+    second_ef = efficiency(second_half)
+    if first_ef <= 0:
+        return None
+    return round((first_ef - second_ef) / first_ef * 100, 1)
+
+
+def get_decoupling(garmin_client: GarminClient, activity: dict) -> float | None:
+    if not should_compute_decoupling(activity):
+        return None
+    try:
+        details = garmin_client.get_activity_details(str(activity['activityId']))
+    except Exception as error:  # keep syncing the rest even if Garmin refuses this request
+        print(f"Could not get details for activity {activity.get('activityId')}: {error}")
+        return None
+    return compute_decoupling(parse_detail_samples(details or {}), _activity_kind(activity))
+
+
+def build_extra_properties(activity: dict, decoupling: float | None, available: set[str]) -> dict:
+    # Number values for the extra columns, limited to the columns that exist in Notion.
+    values = {
+        AVG_HR: _to_number(activity.get('averageHR'), zero_is_missing=True),
+        MAX_HR: _to_number(activity.get('maxHR'), zero_is_missing=True),
+        AVG_CADENCE: _to_number(activity.get('averageRunningCadenceInStepsPerMinute'), zero_is_missing=True),
+        ELEVATION_GAIN: _to_number(activity.get('elevationGain')),
+        ELEVATION_LOSS: _to_number(activity.get('elevationLoss')),
+        DECOUPLING: decoupling,
+    }
+    return {name: value for name, value in values.items() if name in available}
+
+
+def _existing_number(existing_props: dict, name: str):
+    prop = existing_props.get(name)
+    return prop.get('number') if prop else None
+
+
+def ensure_database_properties(notion_client: NotionClient, database_id: str) -> set[str]:
+    # Add any missing extra columns to the Notion database. Returns the extra columns that can be written.
+    try:
+        database = notion_client.databases.retrieve(database_id=database_id)
+    except APIResponseError as error:
+        print(f"Could not read the Notion database columns: {error}")
+        return set()
+
+    existing = set(database.get('properties', {}))
+    missing = [name for name in EXTRA_NUMBER_PROPERTIES if name not in existing]
+    if not missing:
+        return set(EXTRA_NUMBER_PROPERTIES)
+
+    try:
+        notion_client.databases.update(
+            database_id=database_id,
+            properties={name: {"number": {"format": "number"}} for name in missing},
+        )
+        print(f"Added Notion columns: {', '.join(missing)}")
+        return set(EXTRA_NUMBER_PROPERTIES)
+    except APIResponseError as error:
+        print(
+            f"Could not add the Notion columns {', '.join(missing)}: {error}. "
+            "Create them by hand as Number columns; until then they are skipped."
+        )
+        return existing & set(EXTRA_NUMBER_PROPERTIES)
+
+
 def activity_exists(
     notion_client: NotionClient,
     database_id: str,
@@ -154,8 +333,11 @@ def activity_exists(
     return results[0] if results else None
 
 
-def activity_needs_update(existing_activity: dict, new_activity: dict) -> bool:
+def activity_needs_update(existing_activity: dict, new_activity: dict, extra_properties: dict) -> bool:
     existing_props = existing_activity['properties']
+
+    if any(_existing_number(existing_props, name) != value for name, value in extra_properties.items()):
+        return True
 
     activity_name = new_activity.get('activityName', '').lower()
     activity_type, activity_subtype = format_activity_type(
@@ -198,7 +380,7 @@ def activity_needs_update(existing_activity: dict, new_activity: dict) -> bool:
     )
 
 
-def create_activity(notion_client: NotionClient, database_id: str, activity: dict) -> None:
+def create_activity(notion_client: NotionClient, database_id: str, activity: dict, extra_properties: dict) -> None:
     # Create a new activity in the Notion database
     activity_date = activity.get('startTimeGMT')
     activity_name = format_entertainment(activity.get('activityName', 'Unnamed Activity'))
@@ -233,6 +415,7 @@ def create_activity(notion_client: NotionClient, database_id: str, activity: dic
         "PR": {"checkbox": activity.get('pr', False)},
         "Fav": {"checkbox": activity.get('favorite', False)}
     }
+    properties.update({name: {"number": value} for name, value in extra_properties.items()})
 
     page = {
         "parent": {"database_id": database_id},
@@ -245,7 +428,9 @@ def create_activity(notion_client: NotionClient, database_id: str, activity: dic
     notion_client.pages.create(**page)
 
 
-def update_activity(notion_client: NotionClient, existing_activity: dict, new_activity: dict) -> None:
+def update_activity(
+    notion_client: NotionClient, existing_activity: dict, new_activity: dict, extra_properties: dict
+) -> None:
     # Update an existing activity in the Notion database with new data
     activity_name = new_activity.get('activityName', 'Unnamed Activity')
     activity_type, activity_subtype = format_activity_type(
@@ -279,6 +464,7 @@ def update_activity(notion_client: NotionClient, existing_activity: dict, new_ac
         "PR": {"checkbox": new_activity.get('pr', False)},
         "Fav": {"checkbox": new_activity.get('favorite', False)}
     }
+    properties.update({name: {"number": value} for name, value in extra_properties.items()})
 
     update = {
         "page_id": existing_activity['id'],
@@ -299,6 +485,9 @@ def main():
     notion_client, notion_dbs = get_notion_client()
 
     database_id = notion_dbs.activities
+
+    # Make sure the extra columns (HR, cadence, elevation, decoupling) exist in Notion
+    available_extra = ensure_database_properties(notion_client, database_id)
 
     # Get all activities
     activities = get_all_activities(garmin_client, garmin_configuration.activity_fetch_limit)
@@ -322,11 +511,19 @@ def main():
         existing_activity = activity_exists(notion_client, database_id, activity_date, activity_type, activity_name)
 
         if existing_activity:
-            if activity_needs_update(existing_activity, activity):
-                update_activity(notion_client, existing_activity, activity)
+            # Decoupling needs an extra Garmin request per activity, so only compute it when Notion has no value yet
+            decoupling = _existing_number(existing_activity['properties'], DECOUPLING)
+            if decoupling is None and DECOUPLING in available_extra:
+                decoupling = get_decoupling(garmin_client, activity)
+            extra_properties = build_extra_properties(activity, decoupling, available_extra)
+
+            if activity_needs_update(existing_activity, activity, extra_properties):
+                update_activity(notion_client, existing_activity, activity, extra_properties)
                 # print(f"Updated: {activity_type} - {activity_name}")
         else:
-            create_activity(notion_client, database_id, activity)
+            decoupling = get_decoupling(garmin_client, activity) if DECOUPLING in available_extra else None
+            extra_properties = build_extra_properties(activity, decoupling, available_extra)
+            create_activity(notion_client, database_id, activity, extra_properties)
             # print(f"Created: {activity_type} - {activity_name}")
 
 
