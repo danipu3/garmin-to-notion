@@ -141,7 +141,6 @@ def activity_exists(
                 {"property": "Date", "date": {"on_or_after": lookup_min_date.isoformat()}},
                 {"property": "Date", "date": {"on_or_before": lookup_max_date.isoformat()}},
                 # Further refine the search by activity type and name
-                {"property": "Activity Type", "select": {"equals": lookup_type}},
                 {"property": "Activity Name", "title": {"equals": activity_name}}
             ]
         }
