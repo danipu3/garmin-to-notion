@@ -8,6 +8,10 @@ on:
       GARMIN_ACTIVITIES_FETCH_LIMIT:
         type: number
         default: 10
+      GARMIN_ACTIVITIES_START_DATE:
+        description: 'Optional: import all activities since this date (YYYY-MM-DD)'
+        type: string
+        default: ''
 env:
   TZ: 'Europe/Brussels'
 
@@ -32,6 +36,7 @@ jobs:
           NOTION_STEPS_DB_ID: ${{ secrets.NOTION_STEPS_DB_ID }}
           NOTION_SLEEP_DB_ID: ${{ secrets.NOTION_SLEEP_DB_ID }}
           GARMIN_ACTIVITIES_FETCH_LIMIT: ${{ inputs.GARMIN_ACTIVITIES_FETCH_LIMIT || '10' }}
+          GARMIN_ACTIVITIES_START_DATE: ${{ inputs.GARMIN_ACTIVITIES_START_DATE || '' }}
           TZ: 'Europe/Brussels'
         run: |
           uv run python -m src.workflows.garmin-activities
