@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, UTC, timedelta
 
 import pytz
@@ -34,6 +35,10 @@ ACTIVITY_ICONS = {
 
 
 def get_all_activities(garmin_client: GarminClient, limit: int = 1000) -> list[dict]:
+    # If GARMIN_ACTIVITIES_START_DATE (YYYY-MM-DD) is set, fetch every activity since that date.
+    start_date = os.getenv("GARMIN_ACTIVITIES_START_DATE", "").strip()
+    if start_date:
+        return garmin_client.get_activities_by_date(start_date)
     return garmin_client.get_activities(0, limit)
 
 
