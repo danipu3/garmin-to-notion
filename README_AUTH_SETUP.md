@@ -44,11 +44,25 @@ Once complete, the script will print your token between two lines of `=` signs.
 
 Once done, continue to [Step 5 — Set Environment Secrets](README.md#5-set-environment-secrets).
 
+## Let the workflow save the refreshed token :arrows_counterclockwise:
+
+Garmin hands out a new refresh token every time the token is refreshed, and the old one stops working after a few
+days. The workflow therefore writes the refreshed token back to the `GARMIN_AUTH_TOKEN` secret at the end of each run.
+To be allowed to do that it needs a GitHub token:
+
+* On GitHub, go to **Settings → Developer settings → Personal access tokens → Fine-grained tokens** and click
+  **Generate new token**
+  * **Repository access:** *Only select repositories* → your fork of this repository
+  * **Permissions → Repository permissions → Secrets:** *Read and write*
+* Copy the token, then in your fork go to **Settings → Secrets and variables → Actions** and add it as a new
+  repository secret named `GH_SECRETS_TOKEN`
+
+When this GitHub token expires, generate a new one and update the `GH_SECRETS_TOKEN` secret.
+
 ## Token expiry :hourglass:
 
-The token refreshes itself automatically on each run. You should never need to repeat this process unless you change
-your Garmin password or explicitly revoke access from your Garmin account settings.
+With `GH_SECRETS_TOKEN` set, the Garmin token is kept fresh automatically on each run. You should only need to repeat
+this process if you change your Garmin password or revoke access from your Garmin account settings.
 
-If the workflow suddenly fails with a **401 error**, this means Garmin has invalidated your session — most likely
-because you changed your Garmin password or Garmin detected unusual activity on your account. Simply repeat the steps
-above to generate a new token and update the secret.
+If the workflow fails with a **401 error** ("Failed to retrieve social profile"), Garmin no longer accepts the saved
+token. Repeat the steps above to generate a new token and update the `GARMIN_AUTH_TOKEN` secret.
