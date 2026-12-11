@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytz
 from dotenv import load_dotenv, dotenv_values
@@ -13,9 +13,14 @@ load_dotenv()
 CONFIG = dotenv_values()
 
 
-def get_sleep_data(garmin):
+def get_sleep_data(garmin, days=7):
+    # Re-check the last 7 days (oldest first) so days missed by failed or
+    # skipped runs are filled in. Days already in Notion are skipped below.
     today = datetime.today().date()
-    return garmin.get_sleep_data(today.isoformat())
+    return [
+        garmin.get_sleep_data((today - timedelta(days=x)).isoformat())
+        for x in range(days - 1, -1, -1)
+    ]
 
 
 def format_duration(seconds):
@@ -97,11 +102,11 @@ def main():
 
     database_id = notion_dbs.sleep
 
-    data = get_sleep_data(garmin_client)
-    if data:
-        sleep_date = data.get('dailySleepDTO', {}).get('calendarDate')
-        if sleep_date and not sleep_data_exists(notion_client, database_id, sleep_date):
-            create_sleep_data(notion_client, database_id, data, skip_zero_sleep=True)
+    for data in get_sleep_data(garmin_client):
+        if data:
+            sleep_date = data.get('dailySleepDTO', {}).get('calendarDate')
+            if sleep_date and not sleep_data_exists(notion_client, database_id, sleep_date):
+                create_sleep_data(notion_client, database_id, data, skip_zero_sleep=True)
 
 
 if __name__ == '__main__':
