@@ -1,8 +1,10 @@
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from dotenv import load_dotenv
 from garminconnect import Garmin
+from garminconnect.exceptions import GarminConnectAuthenticationError
 
 
 @dataclass(frozen=True)
@@ -24,27 +26,41 @@ def get_garmin_client() -> tuple[Garmin, GarminConfiguration]:
 
 
 def _get_garmin_client() -> Garmin:
-    garmin_auth_token = os.getenv("GARMIN_AUTH_TOKEN")
+    token_file = Path(
+        os.getenv("GARMIN_TOKEN_FILE", "~/.garminconnect/garmin_tokens.json")
+    ).expanduser()
 
-    if not garmin_auth_token:
-        raise ValueError(
-            "GARMIN_AUTH_TOKEN is required. "
-            "See README_AUTH_SETUP.md for instructions on generating a token."
-        )
+    # The token is kept in a file (not passed inline) so the library writes the
+    # refreshed token back to it. Garmin returns a new refresh token on every
+    # refresh, so the old one stops working after a few days. The workflow
+    # copies this file back to the GARMIN_AUTH_TOKEN secret after each run, and
+    # the later scripts of the same run reuse the refreshed token from the file.
+    if not token_file.exists():
+        garmin_auth_token = os.getenv("GARMIN_AUTH_TOKEN")
 
-    # GARMIN_AUTH_TOKEN is passed as an inline JSON string (>512 chars), so the
-    # library treats it as token data rather than a file path. This means the
-    # access token is refreshed in memory on each run via diauth.garmin.com
-    # (standard OAuth2 refresh — separate from the SSO endpoints that are
-    # rate-limited), but the refreshed token is never written back anywhere.
-    #
-    # This is safe as long as Garmin issues non-rotating refresh tokens, which
-    # is currently the case. If that ever changes and runs start failing with
-    # 401s, we might need to add a workflow step that writes the updated token
-    # back to the GARMIN_AUTH_TOKEN secret after each run via `gh secret set`,
-    # or otherwise persist the token across runs.
+        if not garmin_auth_token:
+            raise ValueError(
+                "GARMIN_AUTH_TOKEN is required. "
+                "See README_AUTH_SETUP.md for instructions on generating a token."
+            )
+
+        token_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        token_file.write_text(garmin_auth_token)
+        token_file.chmod(0o600)
+
     garmin_client = Garmin()
-    garmin_client.login(tokenstore=garmin_auth_token)
+
+    try:
+        garmin_client.login(tokenstore=str(token_file))
+    except GarminConnectAuthenticationError:
+        print(
+            "Garmin rejected the saved token (it has expired or been revoked). "
+            "Generate a new one as explained in README_AUTH_SETUP.md and "
+            "update the GARMIN_AUTH_TOKEN secret."
+        )
+        raise
+
+    garmin_client.client.dump(str(token_file))
 
     return garmin_client
 
