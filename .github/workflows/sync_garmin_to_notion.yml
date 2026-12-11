@@ -15,6 +15,11 @@ on:
 env:
   TZ: 'Europe/Brussels'
 
+# Never run two syncs at once: both would refresh the same Garmin token.
+concurrency:
+  group: garmin-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -43,3 +48,29 @@ jobs:
           uv run python -m src.workflows.personal-records
           uv run python -m src.workflows.daily-steps
           uv run python -m src.workflows.sleep-data
+
+      # Garmin gives a new refresh token every time the token is refreshed.
+      # Save it back to the GARMIN_AUTH_TOKEN secret, or the next runs fail
+      # with a 401 a few days later. Needs the GH_SECRETS_TOKEN secret
+      # (see README_AUTH_SETUP.md). Runs even if a script above failed.
+      - name: Save refreshed Garmin token
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GH_SECRETS_TOKEN }}
+          GARMIN_AUTH_TOKEN: ${{ secrets.GARMIN_AUTH_TOKEN }}
+        run: |
+          TOKEN_FILE="$HOME/.garminconnect/garmin_tokens.json"
+          if [ ! -s "$TOKEN_FILE" ]; then
+            echo "No Garmin token file found, nothing to save."
+            exit 0
+          fi
+          if [ "$(cat "$TOKEN_FILE")" = "$GARMIN_AUTH_TOKEN" ]; then
+            echo "Garmin token unchanged, nothing to save."
+            exit 0
+          fi
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The Garmin token was refreshed but could not be saved because the GH_SECRETS_TOKEN secret is missing. See README_AUTH_SETUP.md."
+            exit 1
+          fi
+          gh secret set GARMIN_AUTH_TOKEN --repo "$GITHUB_REPOSITORY" < "$TOKEN_FILE"
+          echo "Refreshed Garmin token saved to the GARMIN_AUTH_TOKEN secret."
