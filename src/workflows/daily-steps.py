@@ -9,7 +9,8 @@ def get_all_daily_steps(garmin):
     """
     Get last x days of daily step count data from Garmin Connect.
     """
-    startdate = date.today() - timedelta(days=1)
+    # Re-check the last 7 days so days missed by failed or skipped runs are filled in.
+    startdate = date.today() - timedelta(days=7)
     daterange = [startdate + timedelta(days=x)
                  for x in range((date.today() - startdate).days)]  # excl. today
     daily_steps = []
