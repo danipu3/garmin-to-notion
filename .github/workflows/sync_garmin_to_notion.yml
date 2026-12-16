@@ -49,6 +49,15 @@ jobs:
           uv run python -m src.workflows.daily-steps
           uv run python -m src.workflows.sleep-data
 
+      # Runs after the sync above, even if it failed, and reuses its Garmin token.
+      - name: Send planned workouts to Garmin
+        if: ${{ !cancelled() }}
+        env:
+          GARMIN_AUTH_TOKEN: ${{ secrets.GARMIN_AUTH_TOKEN }}
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          NOTION_SESSIONS_DB_ID: ${{ secrets.NOTION_SESSIONS_DB_ID }}
+        run: uv run python -m src.workflows.planned-workouts
+
       # Garmin gives a new refresh token every time the token is refreshed.
       # Save it back to the GARMIN_AUTH_TOKEN secret, or the next runs fail
       # with a 401 a few days later. Needs the GH_SECRETS_TOKEN secret
