@@ -49,6 +49,7 @@ For more advanced users, follow these steps to set up the integration:
   * NOTION_PR_DB_ID
   * NOTION_STEPS_DB_ID (optional)
   * NOTION_SLEEP_DB_ID (optional)
+  * NOTION_SESSIONS_DB_ID (optional: sends planned running sessions from Notion to the Garmin calendar, see [planned-workouts.py](src/workflows/planned-workouts.py))
 ### 6. Run Scripts (if not using automatic workflow)
 * Run [garmin-activities.py](https://github.com/chloevoyer/garmin-to-notion/blob/main/garmin-activities.py) to sync your Garmin activities to Notion.  
 `python garmin-activities.py`
